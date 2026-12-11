@@ -18,6 +18,9 @@ run 先打印对方的最终回答，再打印后续处理提示，最后一行�
 
 场景是带配置的 Markdown 文件（scenes/*.md，自定义的放 ~/.config/agent-cast/scenes/）。成员是一条启动命令，不是固定模型：
 同一个命令行工具可以通过 --env-file 接入其他模型，配置文件里不存任何密钥。
+  cast.py member-ssh <名字> <SSH 主机别名> <远端成员> <远端启动命令> [--ssh-config <文件>]
+  cast.py serve-ssh <项目配置.json>               从标准输入接收一次 SSH 只读任务
+  点名 SSH 成员时，run 的目录参数填写远端项目别名。
 """
 from __future__ import annotations
 
@@ -34,8 +37,10 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -69,7 +74,7 @@ class AgentSpec(TypedDict, total=False):
 
 
 class MemberConfig(TypedDict, total=False):
-    kind: AgentKind
+    kind: AgentKind | Literal["ssh"]
     cmd: list[str]
     label: str
     short: str
@@ -78,6 +83,9 @@ class MemberConfig(TypedDict, total=False):
     effort: str
     env_file: str
     firm: bool
+    remote_member: str
+    remote_readonly: bool
+    ssh_config: str
 
 
 class TestResult(TypedDict, total=False):
@@ -136,6 +144,7 @@ MARK = "AGENT_CAST_ACTIVE"  # set for every dispatched agent, so one that finds 
 MINUTES = float(os.environ.get("AGENT_CAST_TIMEOUT", "60"))
 RETRY_COOLDOWN = float(os.environ.get("AGENT_CAST_RETRY_COOLDOWN", "300"))
 MAX_INLINE_DIFF_BYTES = 60000
+MAX_SSH_REQUEST_BYTES = 512 * 1024
 MAX_CLI_PROMPT_BYTES = 20000 if os.name == "nt" else 100000
 CMD_SPECIAL_RE = re.compile(r"[\r\n&|<>^%]")
 HEARTBEAT = float(os.environ.get("AGENT_CAST_HEARTBEAT", "60"))  # seconds between "still waiting" lines
@@ -376,8 +385,12 @@ def validate_config(raw: Any) -> Config:
     if not isinstance(members, dict) or not isinstance(tested, dict) or not isinstance(scenes, dict):
         raise Fail("配置文件缺少 members / tested / scenes 结构", 1)
     for name, m in members.items():
-        if not isinstance(m, dict) or m.get("kind") not in VALID_KINDS or not isinstance(m.get("cmd"), list) or not m["cmd"]:
+        if not isinstance(m, dict) or not isinstance(m.get("cmd"), list) or not m["cmd"]:
             raise Fail(f"配置文件中成员 {name} 定义不完整或 kind 非法", 1)
+        if m.get("kind") == "ssh":
+            validate_ssh_member(m["cmd"], m.get("remote_member"))
+        elif m.get("kind") not in VALID_KINDS:
+            raise Fail(f"配置文件中成员 {name} 的 kind 非法", 1)
     return {"members": members, "tested": tested, "scenes": scenes}
 
 
@@ -638,7 +651,7 @@ def order_of(config: Config, scene: SceneSpec) -> list[str]:
     names = chosen or [n for n in scene["prefer"] if n in config["members"]] + [
         n for n in config["members"] if n not in scene["prefer"]
     ]
-    return [n for n in names if n in config["members"] and usable(config, n, scene)]
+    return [n for n in names if n in config["members"] and config["members"][n]["kind"] != "ssh" and usable(config, n, scene)]
 
 
 def how(config: Config, scene: SceneSpec, name: str, once: Optional[dict[str, str]] = None) -> tuple[str, str, bool]:
@@ -940,7 +953,7 @@ def call_codex(
     log: TextIO,
     deadline: float,
 ) -> CallResult:
-    sandbox = "workspace-write"  # the same in every scene: what it may do is said in the prompt
+    sandbox = "read-only" if member.get("remote_readonly") else "workspace-write"
     fd, out = tempfile.mkstemp(prefix="cast-answer.")
     os.close(fd)
     try:
@@ -1049,6 +1062,8 @@ def call_agy(
             "-p", cli_prompt, "--output-format", "json",
             "--print-timeout", f"{max(1, int((deadline - time.time()) / 60))}m",
         ]
+        if member.get("remote_readonly"):
+            args += ["--mode", "plan", "--sandbox"]
         if model:
             args += ["--model", model]
         if effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
@@ -1596,6 +1611,9 @@ def show(args: list[str]) -> None:
     if me is None:
         print("- 提醒：还没自动认出你是哪个成员，调用 show/run 时请加上 --me <你自己的成员名>，免得调到自己。")
     for name, m in config["members"].items():
+        if m["kind"] == "ssh":
+            print(f"- 成员 {name}：SSH {m['cmd'][0]} → {m['remote_member']}。只读，使用 --to 点名。")
+            continue
         t = config["tested"].get(name)
         state_str = (
             "还没用过（直接用就行，不用提前测试）"
@@ -1666,6 +1684,8 @@ def set_scene(args: list[str]) -> None:
         named = [n for n in extra.get("order", "").split(",") + [extra.get("for", ""), extra.get("first", "")] if n and n != "default"]
         if unknown := [n for n in named if n not in config["members"]]:
             raise Fail(f"没有这个成员：{'、'.join(unknown)}。现有：{'、'.join(config['members'])}", 1)
+        if any(config["members"][n]["kind"] == "ssh" for n in named):
+            raise Fail("SSH 成员通过 run --to 点名，场景和模型偏好在远端配置", 1)
         if "order" in extra:
             if extra["order"] == "default":
                 entry.pop("order", None)
@@ -1722,6 +1742,8 @@ def models(args: list[str]) -> None:
     if len(args) != 1 or args[0] not in config["members"]:
         raise Fail(f"用法：models <成员>，现有：{'、'.join(config['members'])}", 1)
     member = config["members"][args[0]]
+    if member["kind"] == "ssh":
+        raise Fail("SSH 成员的模型列表和设置在远端 Agent Cast 中查看", 1)
     program = newest(member["cmd"][0]) or member["cmd"][0]
     if member["kind"] == "agy":
         print("这个工具的模型名自带思考深度（结尾的 low、medium、high、xhigh）：")
@@ -1793,6 +1815,8 @@ def test(args: list[str]) -> None:
     probe_limit = timeout_minutes() if os.environ.get("AGENT_CAST_TIMEOUT") is not None else min(timeout_minutes(), 3.0)
 
     def probe_one(name: str) -> str:
+        if config["members"][name]["kind"] == "ssh":
+            return f"{name}：用 run ask <远端项目别名> <任务> --to {name} 验证 SSH 只读任务"
         if not explicit_names:
             latest = load()
             if name in latest["tested"]:
@@ -1838,10 +1862,136 @@ def test(args: list[str]) -> None:
     show(["--me", me] if me else [])
 
 
+def valid_alias(value: Any) -> bool:
+    return isinstance(value, str) and MEMBER_NAME_RE.fullmatch(value) is not None
+
+
+def validate_ssh_member(cmd: list[str], remote: Any) -> None:
+    if (len(cmd) != 2 or not valid_alias(cmd[0]) or not isinstance(cmd[1], str)
+            or not cmd[1].strip() or any(c in cmd[1] for c in "\r\n\0") or not valid_alias(remote)):
+        raise Fail("SSH 成员需要有效的主机别名、远端成员名和单行启动命令", 1)
+
+
+def member_ssh(args: list[str]) -> None:
+    ssh_config = options(args, "--ssh-config").get("ssh_config")
+    if len(args) != 4 or not valid_alias(args[0]) or args[0] in ("default", "none"):
+        raise Fail("用法：member-ssh <名字> <SSH 主机别名> <远端成员> <远端启动命令>", 1)
+    name, host, remote, command = args
+    validate_ssh_member([host, command], remote)
+    with state_lock():
+        config = load(required=False)
+        registered: MemberConfig = {"kind": "ssh", "cmd": [host, command], "remote_member": remote}
+        if ssh_config:
+            registered["ssh_config"] = os.path.abspath(os.path.expanduser(ssh_config))
+        config["members"][name] = registered
+        config["tested"].pop(name, None)
+        save(config)
+    say(f"已登记 SSH 成员 {name}（{host} → {remote}）。请用 --to 点名派发只读任务。")
+
+
+def run_ssh(name: str, member: MemberConfig, scene: SceneSpec, project: str, task: str) -> None:
+    if scene["write"] or not valid_alias(project):
+        raise Fail("SSH 成员只接受只读场景，目录参数请填写已配置的远端项目别名", 1)
+    host, command = member["cmd"]
+    limit = timeout_minutes()
+    request = json.dumps({"scene": scene["id"], "project": project, "member": member["remote_member"],
+                          "task": task, "timeout": limit})
+    if len(request) + 2 > MAX_SSH_REQUEST_BYTES:
+        raise Fail("SSH 只读任务太长，请精简任务后再试", 1)
+    exe = shutil.which("ssh")
+    if not exe:
+        raise Fail("找不到 OpenSSH 客户端 ssh", 1)
+    args = [exe, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no"]
+    if config_file := member.get("ssh_config") or os.environ.get("AGENT_CAST_SSH_CONFIG"):
+        args += ["-F", os.path.expanduser(config_file)]
+    with tempfile.NamedTemporaryFile("w+", prefix="cast-ssh.", suffix=".log", delete=False, encoding="utf-8") as log:
+        say(f"已通过 SSH 派给 {name}（{host} / {project}），进度日志：{log.name}")
+        try:
+            code, output = _run_subprocess(args + [host, command], cwd=os.getcwd(), env=os.environ.copy(),
+                                            stdin_data=request + "\n", stderr=log, timeout=limit * 60 + 30)
+        except subprocess.TimeoutExpired:
+            raise Fail(f"等待远端 {name} 超时；请查看日志：{log.name}") from None
+        except OSError as error:
+            raise Fail(f"无法启动 SSH：{error}") from None
+        if code:
+            detail = _log_tail(log, 0, 1200).strip()
+            raise Fail(f"远端 {name} 执行失败（退出码 {code}）" + (f"：{detail}" if detail else f"，请查看 {log.name}"),
+                       code if code in (1, 2, 3, 4, 5) else 2)
+    try:
+        result = json.loads(output)
+        fields = ("answer", "host", "commit")
+        if not isinstance(result, dict) or not all(isinstance(result.get(k), str) and result[k].strip() for k in fields):
+            raise ValueError("invalid response fields")
+    except ValueError:
+        raise Fail(f"远端 {name} 返回了无效的响应；请查看日志：{log.name}") from None
+    print(result["answer"].rstrip())
+    print(f"\n[远端：{result['host']} / {project} / {result['commit']} / {member['remote_member']}]")
+    print(f"[接下来] {(scene['after'] or AFTER).rstrip('。')}。")
+
+
+def serve_ssh(args: list[str]) -> None:
+    if len(args) != 1:
+        raise Fail("用法：serve-ssh <项目配置.json>", 1)
+    try:
+        with open(os.path.expanduser(args[0]), encoding="utf-8") as file:
+            projects = json.load(file)
+        payload = sys.stdin.buffer.readline(MAX_SSH_REQUEST_BYTES + 1)
+        if len(payload) > MAX_SSH_REQUEST_BYTES:
+            raise ValueError("请求过长")
+        request = json.loads(payload)
+    except (OSError, ValueError) as error:
+        raise Fail(f"无法读取 SSH 项目配置或请求：{error}", 1) from None
+    if (not isinstance(request, dict) or set(request) != {"scene", "project", "member", "task", "timeout"}
+            or not all(valid_alias(request.get(k)) for k in ("scene", "project", "member"))
+            or not isinstance(request.get("task"), str) or not request["task"].strip()):
+        raise Fail("SSH 请求格式不正确", 1)
+    scene = scene_of(request["scene"])
+    if scene["write"]:
+        raise Fail("远端只接受只读场景", 1)
+    scene["exec"] = False
+    name = request["member"]
+    config = load()
+    member = config["members"].get(name)
+    if not member or member["kind"] not in ("codex", "agy"):
+        raise Fail("远端成员须是本机安装的 Codex 或 Antigravity", 1)
+    config["members"][name] = dict(member, remote_readonly=True)
+    path = projects.get(request["project"]) if isinstance(projects, dict) else None
+    if not isinstance(path, str) or not os.path.isabs(os.path.expanduser(path)):
+        raise Fail("项目未登记，或登记的路径不是绝对路径", 1)
+    folder = os.path.realpath(os.path.expanduser(path))
+    limit = min(validate_timeout_minutes(request["timeout"]), timeout_minutes())
+    try:
+        root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=folder, encoding="utf-8", timeout=10).strip()
+        if os.path.normcase(os.path.realpath(root)) != os.path.normcase(folder):
+            raise Fail("SSH 项目路径须指向 Git 仓库根目录", 1)
+        commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=folder,
+                                         encoding="utf-8", timeout=10).strip()
+        with tempfile.TemporaryDirectory(prefix="cast-ssh-project.") as work:
+            archive = os.path.join(work, "project.tar")
+            checkout = os.path.join(work, "project")
+            os.mkdir(checkout)
+            subprocess.run(["git", "archive", "--format=tar", "-o", archive, commit], cwd=folder, check=True, timeout=60)
+            with tarfile.open(archive) as contents:
+                contents.extractall(checkout, filter="data")
+            _, before = snapshot(checkout)
+            with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
+                result = call(config, name, scene, checkout, compose_prompt(scene, checkout, request["task"]),
+                              False, None, log, limit_override=limit)
+            _, after = snapshot(checkout)
+            if result["problems"] or touched(before, after):
+                raise Fail("远端只读检查未通过：" + ("；".join(result["problems"]) or "任务副本发生改动"), 3)
+    except (OSError, tarfile.TarError, subprocess.SubprocessError) as error:
+        raise Fail(f"无法准备远端 Git 项目快照：{error}", 2) from None
+    if not result["answer"].strip():
+        raise Fail("远端成员没有返回答案")
+    print(json.dumps({"answer": result["answer"], "host": socket.gethostname(), "commit": commit}))
+
+
 def run(args: list[str]) -> None:
     switched = flags(args, "--allow-dirty", "--force")
     extra = options(args, "--resume", "--to", "--me", "--diff", "--model", "--effort")
-    if len(args) != 3 or not os.path.isdir(args[1]) or not args[2].strip():
+    if len(args) != 3 or not args[2].strip():
         raise Fail(
             "用法：run <场景> <目录> <任务，或写着任务的文件> [--to <成员>] [--me <你自己的成员名>] "
             "[--resume <会话 ID>] [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force]",
@@ -1853,7 +2003,7 @@ def run(args: list[str]) -> None:
     if "model" in once and not (extra.get("to") or extra.get("resume")):
         raise Fail("--model 要跟 --to <成员> 一起用：模型名是各家自己的。", 1)
     config = load()
-    scene, folder = scene_of(args[0]), os.path.realpath(args[1])
+    scene = scene_of(args[0])
     me = detect_me(config, extra.get("me"))
     raw_resume = extra.get("resume", "")
     told, resume = "", ""
@@ -1879,6 +2029,16 @@ def run(args: list[str]) -> None:
         task = args[2]
     if not task.strip():
         raise Fail("任务内容为空，请写清要让对方做什么", 1)
+    target = extra.get("to") or told
+    remote = config["members"].get(target)
+    if remote and remote["kind"] == "ssh":
+        if switched or set(extra) - {"to", "me"}:
+            raise Fail("SSH 只读任务通过 --to 点名，模型和深度由远端配置，追问时请重新派发", 1)
+        run_ssh(target, remote, scene, args[1], task)
+        return
+    if not os.path.isdir(args[1]):
+        raise Fail(f"本机项目目录不存在：{args[1]}。SSH 项目别名请搭配 --to <SSH 成员> 使用。", 1)
+    folder = os.path.realpath(args[1])
     order = order_of(config, scene)
     explicit_to = bool(extra.get("to"))
     name = extra.get("to") or told or next((n for n in order if n != me), None) or next(iter(order), None)
@@ -2019,6 +2179,8 @@ COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "reset": reset,
     "models": models,
     "member": member,
+    "member-ssh": member_ssh,
+    "serve-ssh": serve_ssh,
     "run": run,
 }
 

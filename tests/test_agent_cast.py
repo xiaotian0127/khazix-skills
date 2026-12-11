@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ROOT = REPO_ROOT / "agent-cast"
@@ -152,6 +153,61 @@ def init_git_repo(folder: Path) -> None:
     (folder / "hello.txt").write_text("hello\n", encoding="utf-8")
     subprocess.run(["git", "add", "hello.txt"], cwd=folder, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=folder, check=True)
+
+
+class SshTests(unittest.TestCase):
+    def test_run_serializes_task_without_building_a_shell_command(self) -> None:
+        member = {"kind": "ssh", "cmd": ["demo", "fixed command"], "remote_member": "codex"}
+        config = {"members": {"remote": member}, "tested": {}, "scenes": {}}
+        answer = json.dumps({"answer": "读到了", "host": "server", "commit": "abc"})
+        task = '中文\n$(echo literal) "quoted"'
+        output = io.StringIO()
+        with mock.patch.object(cast, "load", return_value=config), \
+                mock.patch.object(cast.shutil, "which", return_value="ssh"), \
+                mock.patch.object(cast, "_run_subprocess", return_value=(0, answer)) as invoke, \
+                contextlib.redirect_stdout(output):
+            cast.run(["ask", "project-alias", task, "--to", "remote"])
+            with self.assertRaises(cast.Fail):
+                cast.run(["work", "project-alias", task, "--to", "remote"])
+        invoke.assert_called_once()
+        args, kwargs = invoke.call_args
+        self.assertEqual(args[0][-2:], ["demo", "fixed command"])
+        self.assertIn("StrictHostKeyChecking=yes", args[0])
+        self.assertEqual(json.loads(kwargs["stdin_data"])["task"], task)
+        self.assertIn("server / project-alias / abc / codex", output.getvalue())
+        self.assertEqual(cast.order_of(config, cast.scene_of("ask")), [])
+
+    def test_serve_uses_committed_snapshot_and_refuses_write_scene(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            project = folder / "repo"
+            project.mkdir()
+            init_git_repo(project)
+            (project / "hello.txt").write_text("uncommitted", encoding="utf-8")
+            projects = folder / "projects.json"
+            projects.write_text(json.dumps({"sample": str(project)}), encoding="utf-8")
+            config = {"members": {"codex": {"kind": "codex", "cmd": ["codex"]}}, "tested": {}, "scenes": {}}
+            request = {"scene": "ask", "member": "codex", "project": "sample", "task": "read", "timeout": 1}
+
+            def answer(config, name, scene, checkout, *args, **kwargs):
+                self.assertTrue(config["members"][name]["remote_readonly"])
+                self.assertFalse(scene["exec"])
+                self.assertEqual((Path(checkout) / "hello.txt").read_text(encoding="utf-8"), "hello\n")
+                return {"answer": "hello", "problems": []}
+
+            with mock.patch.object(cast, "load", return_value=config), \
+                    mock.patch.object(cast, "call", side_effect=answer) as invoke:
+                result = io.StringIO()
+                with mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))), \
+                        contextlib.redirect_stdout(result):
+                    cast.serve_ssh([str(projects)])
+                self.assertEqual(json.loads(result.getvalue())["answer"], "hello")
+                request["scene"] = "work"
+                with mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))), \
+                        self.assertRaises(cast.Fail):
+                    cast.serve_ssh([str(projects)])
+            invoke.assert_called_once()
+            self.assertEqual((project / "hello.txt").read_text(encoding="utf-8"), "uncommitted")
 
 
 class SchemaAndUnitTests(unittest.TestCase):

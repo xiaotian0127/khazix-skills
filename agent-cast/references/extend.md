@@ -29,6 +29,27 @@ cast.py member <名字> <codex|claude|agy|zcode|openclaw|acp> [--] <启动命令
 
 运行 `cast.py models <成员>` 可以查看该成员可选的模型和思考深度。
 
+## SSH 只读成员
+
+两端使用带 SSH 功能的同版 Agent Cast。远端以普通账户登录 Codex 或 Antigravity，并用 `member` 登记成员。远端配置一个 JSON 文件，把项目别名映射到 Git 仓库根目录，路径可用远端家目录的 `~`：
+
+```json
+{"demo": "~/projects/demo"}
+```
+
+本机先配置 OpenSSH 主机别名（如 `cast-host`）、身份密钥和已验证的主机密钥。默认读取 OpenSSH 的常规配置，可用 `member-ssh --ssh-config <文件>` 为成员指定独立配置，或用环境变量 `AGENT_CAST_SSH_CONFIG` 指定全局备用配置。SSH 使用批处理模式，密钥有口令时先加载到 SSH agent。任务专用密钥可在远端 `authorized_keys` 中绑定同一条 `serve-ssh` 命令并加上 `restrict`。
+
+```shell
+cast.py member-ssh remote-codex cast-host codex "python3 ~/.local/share/agent-cast/cast.py serve-ssh ~/.config/agent-cast/projects.json"
+cast.py member-ssh remote-antigravity cast-host antigravity "python3 ~/.local/share/agent-cast/cast.py serve-ssh ~/.config/agent-cast/projects.json"
+cast.py run ask demo "读一下 README，概括项目用途" --to remote-codex
+cast.py run review demo "核对 README 和实际目录是否一致" --to remote-antigravity
+```
+
+远端检查场景和项目别名，从登记仓库的 HEAD 提取一次性文件快照。返回主机名和提交号。仅发送任务正文，远端快照只包含该提交的归档内容，本机 diff、未提交文件、Git 历史和子模块内容不在快照里。审指定改动时，请先同步到远端或把 diff 写进任务正文。
+
+远端 Codex 使用只读沙箱，Antigravity 使用 plan 模式和终端沙箱。远端执行前后核对快照。SSH 成员只接受显式点名的只读任务，模型和深度用远端配置，追问时重新发起。接收端需要 Python 3.12 或更新版本和 Git。
+
 ## 自定义场景
 
 内置场景在 `scenes/` 目录。自己加的场景放在 `~/.config/agent-cast/scenes/`，这样升级 skill 时不会被覆盖；和内置场景同名时，优先使用你自己的版本。
