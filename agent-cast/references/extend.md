@@ -31,7 +31,7 @@ cast.py member <名字> <codex|claude|agy|zcode|openclaw|acp> [--] <启动命令
 
 ## SSH 只读成员
 
-两端使用带 SSH 功能的同版 Agent Cast。远端以普通账户登录 Codex 或 Antigravity，并用 `member` 登记成员。远端配置一个 JSON 文件，把项目别名映射到 Git 仓库根目录，路径可用远端家目录的 `~`：
+两端使用带 SSH 功能的同版 Agent Cast。远端以普通账户配置 Codex、Antigravity、Claude Code 或 Pi 的认证，并用 `member` 登记成员。对于 Pi，使用 `member pi pi <Pi CLI 路径>`。远端配置一个 JSON 文件，把项目别名映射到 Git 仓库根目录，路径可用远端家目录的 `~`：
 
 ```json
 {"demo": "~/projects/demo"}
@@ -48,7 +48,19 @@ cast.py run review demo "核对 README 和实际目录是否一致" --to remote-
 
 远端检查场景和项目别名，从登记仓库的 HEAD 提取一次性文件快照。返回主机名和提交号。仅发送任务正文，远端快照只包含该提交的归档内容，本机 diff、未提交文件、Git 历史和子模块内容不在快照里。审指定改动时，请先同步到远端或把 diff 写进任务正文。
 
-远端 Codex 使用只读沙箱，Antigravity 使用 plan 模式和终端沙箱。远端执行前后核对快照。SSH 成员只接受显式点名的只读任务，模型和深度用远端配置，追问时重新发起。接收端需要 Python 3.12 或更新版本和 Git。
+远端 Codex 使用只读沙箱，Antigravity 使用 plan 模式和终端沙箱。Claude Code 和 Pi 只开放文件查看与搜索工具，调用时关闭 MCP。远端执行前后核对快照。SSH 成员只接受显式点名的只读任务，模型和深度用远端配置，追问时重新发起。接收端需要 Python 3.12 或更新版本和 Git。
+
+Antigravity 成员用该账户登录的原版 `agy`，通过 Google 支持的 headless 模式完成具体任务。Google 登录凭据和配额由官方客户端处理；遇到拒绝或限额，按客户端提示处理。使用 Pi 等其他 CLI 直接调用 Gemini 时，用独立的 Gemini API 或 Vertex AI 凭据。[Google Antigravity 条款](https://antigravity.google/terms/) · [Google FAQ](https://antigravity.google/docs/faq/)
+
+同步等待用 `run`。在 Linux 远端运行长任务时，使用异步派单：
+
+```shell
+cast.py submit ask demo "查一下异常处理路径" --to remote-codex
+cast.py status <成员:任务编号>
+cast.py result <成员:任务编号>
+```
+
+提交时固定远端的 Git 提交，任务状态和结果保存在远端用户的 Agent Cast 配置目录下的 `ssh-jobs/`。每次查询重新建立一次短 SSH 连接，可以断开终端后再查询。提交回执丢失时，先用本机打印的编号查状态；若远端没有任务记录，用相同参数和 `--job-id <32 位任务编号>` 重试。相同编号只执行一次。服务器重启中断的任务需要新建编号重跑。
 
 ## 自定义场景
 

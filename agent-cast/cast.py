@@ -7,7 +7,7 @@
   cast.py reset                               清空配置和运行记录，重新开始
   cast.py set <场景> [--first <成员>] [--order a,b,c] [--for <成员> [--model M] [--effort E]]
   cast.py models <成员>                        查看这个成员可选的模型和思考深度
-  cast.py member <名字> <接入方式> <启动命令...>  手动添加一个成员（接入方式：codex | claude | agy | zcode | openclaw | acp）
+  cast.py member <名字> <接入方式> <启动命令...>  手动添加一个成员（接入方式：codex | claude | agy | zcode | openclaw | acp | pi）
           [--model M] [--effort E] [--env-file F]（启动命令自带同名参数时，前面加 -- 隔开）
   cast.py run <场景> <目录> <任务，或写着任务的文件> [--to <成员>] [--me <成员>] [--resume <会话 ID>]
           [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force]
@@ -20,6 +20,10 @@ run 先打印对方的最终回答，再打印后续处理提示，最后一行�
 同一个命令行工具可以通过 --env-file 接入其他模型，配置文件里不存任何密钥。
   cast.py member-ssh <名字> <SSH 主机别名> <远端成员> <远端启动命令> [--ssh-config <文件>]
   cast.py serve-ssh <项目配置.json>               从标准输入接收一次 SSH 只读任务
+  cast.py submit <场景> <远端项目> <任务或任务文件> --to <SSH 成员> [--job-id <任务编号>]
+  cast.py status <成员:任务编号>                 查看远端任务状态
+  cast.py result <成员:任务编号>                 取回远端任务结果
+  cast.py ssh-worker <项目配置.json> <任务编号>   远端后台任务入口，由 serve-ssh 启动
   点名 SSH 成员时，run 的目录参数填写远端项目别名。
 """
 from __future__ import annotations
@@ -44,6 +48,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Callable, Iterator, Literal, Optional, TextIO, TypedDict
 
 try:
@@ -56,7 +61,7 @@ try:
 except ImportError:  # POSIX
     msvcrt = None  # type: ignore[assignment]
 
-AgentKind = Literal["codex", "claude", "agy", "zcode", "openclaw", "acp"]
+AgentKind = Literal["codex", "claude", "agy", "zcode", "openclaw", "acp", "pi"]
 AccessMode = Literal["read", "write"]
 EffortLevel = Literal["", "none", "low", "medium", "high", "xhigh", "max"]
 
@@ -145,6 +150,7 @@ MINUTES = float(os.environ.get("AGENT_CAST_TIMEOUT", "60"))
 RETRY_COOLDOWN = float(os.environ.get("AGENT_CAST_RETRY_COOLDOWN", "300"))
 MAX_INLINE_DIFF_BYTES = 60000
 MAX_SSH_REQUEST_BYTES = 512 * 1024
+SSH_JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
 MAX_CLI_PROMPT_BYTES = 20000 if os.name == "nt" else 100000
 CMD_SPECIAL_RE = re.compile(r"[\r\n&|<>^%]")
 HEARTBEAT = float(os.environ.get("AGENT_CAST_HEARTBEAT", "60"))  # seconds between "still waiting" lines
@@ -159,7 +165,7 @@ HOST_SESSION_VARS: tuple[str, ...] = (
 )
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 AUTH_ERROR_RE = re.compile(r"login|sign.?in|登录|authenticat|unauthori[sz]ed|api.?key|not logged in", re.I)
-VALID_KINDS: tuple[str, ...] = ("codex", "claude", "agy", "zcode", "openclaw", "acp")
+VALID_KINDS: tuple[str, ...] = ("codex", "claude", "agy", "zcode", "openclaw", "acp", "pi")
 VALID_ACCESS: tuple[str, ...] = ("read", "write")
 VALID_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high", "xhigh", "max")
 SCENE_META_KEYS: frozenset[str] = frozenset(
@@ -1020,7 +1026,11 @@ def call_claude(
         args += ["--resume", resume]
     # The same in every scene: what it may do is said in the prompt.
     # macOS/Linux use Claude Code's built-in sandbox; Windows lacks native Seatbelt/Bubblewrap sandboxing.
-    if os.name == "nt":
+    if member.get("remote_readonly"):
+        args += ["--permission-mode", "plan", "--tools", "Read,Glob,Grep",
+                 "--setting-sources", "user", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                 "--no-session-persistence"]
+    elif os.name == "nt":
         args += ["--permission-mode", "bypassPermissions"]
     else:
         box = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True}}
@@ -1088,12 +1098,40 @@ def call_agy(
         needs_login = bool(AUTH_ERROR_RE.search(tail))
         raise Fail(("它还没登录，请用户自己在终端里登录一次：" if needs_login else "Antigravity 没返回结果：") + (tail or "看进度日志"))
     error = str(data.get("error") or "")
-    if "violation of Terms" in error or "PERMISSION_DENIED" in error:
-        raise Fail(f"Antigravity 账号被停用了：{error[:300]}。不要重试，告诉用户。")
+    if "violation of terms" in error.lower() or "PERMISSION_DENIED" in error:
+        raise Fail(f"Antigravity 拒绝了请求：{error[:300]}。请查看官方客户端提示。", 1)
     if not str(data.get("response") or "").strip():
         tail = error[:400] or _log_tail(log, start)
         raise Fail(f"Antigravity 没给回答（{data.get('status')}）：{tail}")
     return {"answer": str(data["response"]), "session": str(data.get("conversation_id") or resume or ""), "problems": []}
+
+
+def call_pi(
+    member: MemberConfig,
+    model: str,
+    effort: str,
+    folder: str,
+    prompt: Optional[str],
+    write: bool,
+    resume: Optional[str],
+    log: TextIO,
+    deadline: float,
+) -> CallResult:
+    if write or resume:
+        raise Fail("Pi 成员当前只支持单轮只读任务", 1)
+    args = member["cmd"] + ["--print", "--no-session", "--tools", "read,grep,find,ls",
+                            "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates",
+                            "--no-context-files"]
+    if model:
+        args += ["--model", model]
+    if effort:
+        args += ["--thinking", "off" if effort == "none" else effort]
+    start = log.tell()
+    code, stdout = _run_subprocess(args, cwd=folder, env=environment(member), stdin_data=prompt or "", stderr=log,
+                                   timeout=max(1.0, deadline - time.time()))
+    if code or not stdout.strip():
+        raise Fail("Pi 没有返回答案：" + (_log_tail(log, start) or _strip_ansi(stdout).strip()[-400:]))
+    return {"answer": stdout, "session": "", "problems": []}
 
 
 def call_zcode(
@@ -1383,7 +1421,8 @@ def call_acp(
 
 
 Caller = Callable[[MemberConfig, str, str, str, Optional[str], bool, Optional[str], TextIO, float], CallResult]
-CALL: dict[str, Caller] = {"codex": call_codex, "claude": call_claude, "agy": call_agy, "zcode": call_zcode, "openclaw": call_openclaw, "acp": call_acp}
+CALL: dict[str, Caller] = {"codex": call_codex, "claude": call_claude, "agy": call_agy, "zcode": call_zcode,
+                           "openclaw": call_openclaw, "acp": call_acp, "pi": call_pi}
 
 
 def _version_key(path: str) -> list[tuple[int, Any]]:
@@ -1504,6 +1543,8 @@ def setup(args: list[str]) -> None:
                 config["members"][agent["id"]] = entry
             else:
                 existing = config["members"][agent["id"]]
+                if existing["kind"] == "ssh":
+                    continue
                 old_bin = existing["cmd"][0]
                 if not (shutil.which(old_bin) or newest(old_bin)):
                     existing["cmd"] = [saved] + agent.get("args", [])
@@ -1776,7 +1817,7 @@ def member(args: list[str]) -> None:
         args = args[:sep] + args[sep + 1 :]
     if len(args) < 3 or args[1] not in CALL:
         raise Fail(
-            "用法：member <名字> <codex|claude|agy|zcode|openclaw|acp> [--] <启动命令…> "
+            "用法：member <名字> <codex|claude|agy|zcode|openclaw|acp|pi> [--] <启动命令…> "
             "[--model M] [--effort E] [--env-file F(每行 KEY=VALUE)]",
             1,
         )
@@ -1889,27 +1930,30 @@ def member_ssh(args: list[str]) -> None:
     say(f"已登记 SSH 成员 {name}（{host} → {remote}）。请用 --to 点名派发只读任务。")
 
 
-def run_ssh(name: str, member: MemberConfig, scene: SceneSpec, project: str, task: str) -> None:
+def ssh_task_request(scene: SceneSpec, project: str, task: str) -> dict[str, Any]:
     if scene["write"] or not valid_alias(project):
         raise Fail("SSH 成员只接受只读场景，目录参数请填写已配置的远端项目别名", 1)
+    return {"scene": scene["id"], "project": project, "task": task, "timeout": timeout_minutes()}
+
+
+def ssh_request(name: str, member: MemberConfig, payload: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
     host, command = member["cmd"]
-    limit = timeout_minutes()
-    request = json.dumps({"scene": scene["id"], "project": project, "member": member["remote_member"],
-                          "task": task, "timeout": limit})
+    request = json.dumps({**payload, "member": member["remote_member"]})
     if len(request) + 2 > MAX_SSH_REQUEST_BYTES:
         raise Fail("SSH 只读任务太长，请精简任务后再试", 1)
     exe = shutil.which("ssh")
     if not exe:
         raise Fail("找不到 OpenSSH 客户端 ssh", 1)
     args = [exe, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no"]
     if config_file := member.get("ssh_config") or os.environ.get("AGENT_CAST_SSH_CONFIG"):
         args += ["-F", os.path.expanduser(config_file)]
     with tempfile.NamedTemporaryFile("w+", prefix="cast-ssh.", suffix=".log", delete=False, encoding="utf-8") as log:
-        say(f"已通过 SSH 派给 {name}（{host} / {project}），进度日志：{log.name}")
+        say(f"SSH {name}（{host}），进度日志：{log.name}")
         try:
             code, output = _run_subprocess(args + [host, command], cwd=os.getcwd(), env=os.environ.copy(),
-                                            stdin_data=request + "\n", stderr=log, timeout=limit * 60 + 30)
+                                            stdin_data=request + "\n", stderr=log, timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             raise Fail(f"等待远端 {name} 超时；请查看日志：{log.name}") from None
         except OSError as error:
@@ -1920,28 +1964,39 @@ def run_ssh(name: str, member: MemberConfig, scene: SceneSpec, project: str, tas
                        code if code in (1, 2, 3, 4, 5) else 2)
     try:
         result = json.loads(output)
-        fields = ("answer", "host", "commit")
-        if not isinstance(result, dict) or not all(isinstance(result.get(k), str) and result[k].strip() for k in fields):
-            raise ValueError("invalid response fields")
+        if not isinstance(result, dict):
+            raise ValueError("invalid response")
     except ValueError:
         raise Fail(f"远端 {name} 返回了无效的响应；请查看日志：{log.name}") from None
+    return result
+
+
+def print_ssh_answer(result: dict[str, Any], project: str, member: str, after: str = "") -> None:
+    if not all(isinstance(result.get(k), str) and result[k].strip() for k in ("answer", "host", "commit")):
+        raise Fail("远端响应缺少答案、主机或提交号")
     print(result["answer"].rstrip())
-    print(f"\n[远端：{result['host']} / {project} / {result['commit']} / {member['remote_member']}]")
-    print(f"[接下来] {(scene['after'] or AFTER).rstrip('。')}。")
+    print(f"\n[远端：{result['host']} / {project} / {result['commit']} / {member}]")
+    print(f"[接下来] {(after or AFTER).rstrip('。')}。")
 
 
-def serve_ssh(args: list[str]) -> None:
-    if len(args) != 1:
-        raise Fail("用法：serve-ssh <项目配置.json>", 1)
+def run_ssh(name: str, member: MemberConfig, scene: SceneSpec, project: str, task: str) -> None:
+    request = ssh_task_request(scene, project, task)
+    result = ssh_request(name, member, request, request["timeout"] * 60 + 180)
+    print_ssh_answer(result, project, member["remote_member"], scene["after"])
+
+
+def read_ssh_projects(path: str) -> dict[str, str]:
     try:
-        with open(os.path.expanduser(args[0]), encoding="utf-8") as file:
+        with open(path, encoding="utf-8") as file:
             projects = json.load(file)
-        payload = sys.stdin.buffer.readline(MAX_SSH_REQUEST_BYTES + 1)
-        if len(payload) > MAX_SSH_REQUEST_BYTES:
-            raise ValueError("请求过长")
-        request = json.loads(payload)
+        if not isinstance(projects, dict):
+            raise ValueError("远端项目配置须为 JSON 对象")
+        return projects
     except (OSError, ValueError) as error:
-        raise Fail(f"无法读取 SSH 项目配置或请求：{error}", 1) from None
+        raise Fail(f"无法读取 SSH 项目配置：{error}", 1) from None
+
+
+def prepare_ssh_task(request: Any, projects: dict[str, str]) -> tuple[Config, SceneSpec, str, str, float]:
     if (not isinstance(request, dict) or set(request) != {"scene", "project", "member", "task", "timeout"}
             or not all(valid_alias(request.get(k)) for k in ("scene", "project", "member"))
             or not isinstance(request.get("task"), str) or not request["task"].strip()):
@@ -1953,8 +2008,8 @@ def serve_ssh(args: list[str]) -> None:
     name = request["member"]
     config = load()
     member = config["members"].get(name)
-    if not member or member["kind"] not in ("codex", "agy"):
-        raise Fail("远端成员须是本机安装的 Codex 或 Antigravity", 1)
+    if not member or member["kind"] not in ("codex", "agy", "claude", "pi"):
+        raise Fail("远端成员须是本机安装的 Codex、Antigravity、Claude Code 或 Pi", 1)
     config["members"][name] = dict(member, remote_readonly=True)
     path = projects.get(request["project"]) if isinstance(projects, dict) else None
     if not isinstance(path, str) or not os.path.isabs(os.path.expanduser(path)):
@@ -1967,6 +2022,15 @@ def serve_ssh(args: list[str]) -> None:
             raise Fail("SSH 项目路径须指向 Git 仓库根目录", 1)
         commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=folder,
                                          encoding="utf-8", timeout=10).strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Fail(f"无法读取远端 Git 项目：{error}", 2) from None
+    return config, scene, folder, commit, limit
+
+
+def execute_ssh_task(config: Config, scene: SceneSpec, folder: str, commit: str, limit: float,
+                     request: dict[str, Any]) -> dict[str, str]:
+    name = request["member"]
+    try:
         with tempfile.TemporaryDirectory(prefix="cast-ssh-project.") as work:
             archive = os.path.join(work, "project.tar")
             checkout = os.path.join(work, "project")
@@ -1975,8 +2039,11 @@ def serve_ssh(args: list[str]) -> None:
             with tarfile.open(archive) as contents:
                 contents.extractall(checkout, filter="data")
             _, before = snapshot(checkout)
+            task = request["task"]
+            if config["members"][name]["kind"] == "agy":
+                task = "优先使用内建文件读取、搜索工具，避免需要批准的终端命令。\n\n" + task
             with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
-                result = call(config, name, scene, checkout, compose_prompt(scene, checkout, request["task"]),
+                result = call(config, name, scene, checkout, compose_prompt(scene, checkout, task),
                               False, None, log, limit_override=limit)
             _, after = snapshot(checkout)
             if result["problems"] or touched(before, after):
@@ -1985,7 +2052,179 @@ def serve_ssh(args: list[str]) -> None:
         raise Fail(f"无法准备远端 Git 项目快照：{error}", 2) from None
     if not result["answer"].strip():
         raise Fail("远端成员没有返回答案")
-    print(json.dumps({"answer": result["answer"], "host": socket.gethostname(), "commit": commit}))
+    return {"answer": result["answer"], "host": socket.gethostname(), "commit": commit}
+
+
+def ssh_job_path(job_id: Any) -> str:
+    if not isinstance(job_id, str) or not SSH_JOB_ID_RE.fullmatch(job_id):
+        raise Fail("SSH 任务编号须为 32 位小写十六进制", 1)
+    return os.path.join(os.path.dirname(config_path()), "ssh-jobs", job_id + ".json")
+
+
+def read_ssh_job(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as file:
+            job = json.load(file)
+            if not isinstance(job, dict):
+                raise ValueError("任务记录须为 JSON 对象")
+            return job
+    except FileNotFoundError:
+        raise Fail("远端没有这个任务；如果提交时断线，可用原编号与同一任务重新提交", 1) from None
+    except (OSError, ValueError) as error:
+        raise Fail(f"无法读取远端任务记录：{error}", 2) from None
+
+
+def ssh_job_view(job_id: str, job: dict[str, Any], include_result: bool = False) -> dict[str, Any]:
+    view = {key: job[key] for key in ("state", "host", "commit")}
+    view.update(id=job_id, project=job["request"]["project"], member=job["request"]["member"])
+    if view["state"] in ("queued", "running") and time.time() > job["expires"]:
+        view.update(state="failed", error="远端任务未在限时内写回状态，可能中途退出；如需重跑，请新建任务。", code=2)
+    elif view["state"] == "failed":
+        view.update(error=job["error"], code=job["code"])
+    elif include_result and view["state"] == "completed":
+        view.update(job["result"])
+    return view
+
+
+def submit_ssh_job(projects_file: str, projects: dict[str, str], job_id: str,
+                   request: dict[str, Any]) -> dict[str, Any]:
+    path = ssh_job_path(job_id)
+    with state_lock():
+        if os.path.exists(path):
+            job = read_ssh_job(path)
+            if job["request"] != request:
+                raise Fail("这个编号已绑定另一条 SSH 任务；请恢复原任务参数或使用新编号", 1)
+        else:
+            _, _, folder, commit, limit = prepare_ssh_task(request, projects)
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            job = {"state": "queued", "request": request, "host": socket.gethostname(), "folder": folder,
+                   "commit": commit, "limit": limit, "expires": time.time() + limit * 60 + 180}
+            write_json_atomic(path, job)
+        view = ssh_job_view(job_id, job)
+        if view["state"] == "queued":
+            try:
+                with open(path + ".log", "a", encoding="utf-8", opener=private_log) as log:
+                    subprocess.Popen([sys.executable, os.path.realpath(__file__), "ssh-worker", projects_file, job_id],
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            except OSError as error:
+                raise Fail(f"暂时无法启动远端后台任务；可用原编号重试：{error}") from None
+        return view
+
+
+def private_log(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
+
+
+def ssh_worker(args: list[str]) -> None:
+    if len(args) != 2:
+        raise Fail("用法：ssh-worker <项目配置.json> <任务编号>", 1)
+    projects_file, job_id = args
+    path = ssh_job_path(job_id)
+    with state_lock():
+        job = read_ssh_job(path)
+        if ssh_job_view(job_id, job)["state"] != "queued":
+            return
+        job["state"] = "running"
+        write_json_atomic(path, job)
+    try:
+        request = job["request"]
+        config, scene, folder, _, limit = prepare_ssh_task(request, read_ssh_projects(projects_file))
+        if folder != job["folder"]:
+            raise Fail("远端项目登记发生变化，请重新提交任务", 1)
+        job["result"] = execute_ssh_task(config, scene, folder, job["commit"], min(limit, job["limit"]), request)
+        job["state"] = "completed"
+    except Fail as error:
+        job.update(state="failed", code=error.code, error=str(error))
+    except (OSError, ValueError) as error:
+        job.update(state="failed", code=2, error=f"远端任务执行失败：{error}")
+    write_json_atomic(path, job)
+
+
+def serve_ssh(args: list[str]) -> None:
+    if len(args) != 1:
+        raise Fail("用法：serve-ssh <项目配置.json>", 1)
+    projects_file = os.path.abspath(os.path.expanduser(args[0]))
+    try:
+        payload = sys.stdin.buffer.readline(MAX_SSH_REQUEST_BYTES + 1)
+        if len(payload) > MAX_SSH_REQUEST_BYTES:
+            raise ValueError("请求过长")
+        request = json.loads(payload)
+        if not isinstance(request, dict):
+            raise ValueError("请求须为 JSON 对象")
+    except ValueError as error:
+        raise Fail(f"无法读取 SSH 请求：{error}", 1) from None
+    action = request.pop("action", None)
+    if action is None:
+        result = execute_ssh_task(*prepare_ssh_task(request, read_ssh_projects(projects_file)), request)
+    elif action == "submit":
+        job_id = request.pop("id", None)
+        ssh_job_path(job_id)
+        result = submit_ssh_job(projects_file, read_ssh_projects(projects_file), job_id, request)
+    elif action in ("status", "result") and set(request) == {"id", "member"}:
+        job = read_ssh_job(ssh_job_path(request["id"]))
+        if job["request"]["member"] != request["member"]:
+            raise Fail("任务编号与远端成员不匹配", 1)
+        result = ssh_job_view(request["id"], job, action == "result")
+    else:
+        raise Fail("未知的 SSH 任务操作", 1)
+    print(json.dumps(result))
+
+
+def read_task(text_or_path: str) -> str:
+    task_path = os.path.expanduser(text_or_path)
+    if os.path.isfile(task_path):
+        try:
+            with open(task_path, encoding="utf-8-sig") as file:
+                text_or_path = file.read()
+        except UnicodeDecodeError:
+            raise Fail(f"任务文件 {task_path} 不是 UTF-8 文本，没法读入", 1) from None
+    if not text_or_path.strip():
+        raise Fail("任务内容为空，请写清要让对方做什么", 1)
+    return text_or_path
+
+
+def ssh_target(name: str) -> MemberConfig:
+    member = load()["members"].get(name)
+    if not member or member["kind"] != "ssh":
+        raise Fail("请用已登记的 SSH 成员名", 1)
+    return member
+
+
+def submit(args: list[str]) -> None:
+    extra = options(args, "--to", "--job-id")
+    if len(args) != 3 or not extra.get("to"):
+        raise Fail("用法：submit <只读场景> <远端项目> <任务> --to <SSH 成员> [--job-id <任务编号>]", 1)
+    name = extra["to"]
+    member = ssh_target(name)
+    job_id = extra.get("job_id") or uuid.uuid4().hex
+    if not SSH_JOB_ID_RE.fullmatch(job_id):
+        raise Fail("SSH 任务编号须为 32 位小写十六进制", 1)
+    request = ssh_task_request(scene_of(args[0]), args[1], read_task(args[2]))
+    say(f"任务编号：{name}:{job_id}（连接中断后仍可用该编号查询）")
+    result = ssh_request(name, member, {**request, "action": "submit", "id": job_id}, 45)
+    print_ssh_job(name, job_id, result, False)
+
+
+def print_ssh_job(name: str, job_id: str, result: dict[str, Any], get_answer: bool) -> None:
+    state = result.get("state")
+    if result.get("id") != job_id or state not in ("queued", "running", "completed", "failed"):
+        raise Fail("远端返回了无效的任务状态")
+    print(f"[任务：{name}:{job_id} / {state} / {result.get('commit', '')}]")
+    if state == "failed":
+        raise Fail(str(result.get("error") or "远端任务失败"), result.get("code") or 2)
+    if get_answer and state == "completed":
+        print_ssh_answer(result, result["project"], result["member"])
+
+
+def ssh_job_command(args: list[str], action: str) -> None:
+    if len(args) != 1:
+        raise Fail(f"用法：{action} <成员:任务编号>", 1)
+    name, _, job_id = args[0].partition(":")
+    if not SSH_JOB_ID_RE.fullmatch(job_id):
+        raise Fail("请输入有效的 <成员:任务编号>", 1)
+    member = ssh_target(name)
+    result = ssh_request(name, member, {"action": action, "id": job_id}, 25)
+    print_ssh_job(name, job_id, result, action == "result")
 
 
 def run(args: list[str]) -> None:
@@ -2018,17 +2257,7 @@ def run(args: list[str]) -> None:
             resume = raw_resume
     if told and extra.get("to") and told != extra["to"]:
         raise Fail(f"--to {extra['to']} 与 --resume 里的成员 {told} 不一致，请只保留正确的那个。", 1)
-    task_path = os.path.expanduser(args[2])
-    if os.path.isfile(task_path):
-        try:
-            with open(task_path, encoding="utf-8") as f:
-                task = f.read()
-        except UnicodeDecodeError:
-            raise Fail(f"任务文件 {task_path} 不是 UTF-8 文本，没法读入", 1)
-    else:
-        task = args[2]
-    if not task.strip():
-        raise Fail("任务内容为空，请写清要让对方做什么", 1)
+    task = read_task(args[2])
     target = extra.get("to") or told
     remote = config["members"].get(target)
     if remote and remote["kind"] == "ssh":
@@ -2181,6 +2410,10 @@ COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "member": member,
     "member-ssh": member_ssh,
     "serve-ssh": serve_ssh,
+    "submit": submit,
+    "status": lambda args: ssh_job_command(args, "status"),
+    "result": lambda args: ssh_job_command(args, "result"),
+    "ssh-worker": ssh_worker,
     "run": run,
 }
 

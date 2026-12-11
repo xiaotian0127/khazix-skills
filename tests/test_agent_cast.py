@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -156,6 +157,58 @@ def init_git_repo(folder: Path) -> None:
 
 
 class SshTests(unittest.TestCase):
+    def test_async_job_survives_receiver_exit_and_claims_only_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            project = home / "project"
+            project.mkdir()
+            init_git_repo(project)
+            projects = home / "projects.json"
+            projects.write_text(json.dumps({"demo": str(project)}), encoding="utf-8")
+            ledger = home / "invocations.txt"
+            fake_pi = home / "pi.py"
+            fake_pi.write_text(
+                "from pathlib import Path\nimport sys, time\n"
+                + f"with open({str(ledger)!r}, 'a', encoding='utf-8') as f: f.write('run\\n')\n"
+                + "assert 'test task' in sys.stdin.read()\n"
+                + "time.sleep(2)\nprint(Path('hello.txt').read_text().strip())\n",
+                encoding="utf-8",
+            )
+            config_file = home / "config.json"
+            config_file.write_text(json.dumps({
+                "members": {"pi": {"kind": "pi", "cmd": [sys.executable, str(fake_pi)]}},
+                "tested": {}, "scenes": {},
+            }), encoding="utf-8")
+            env = dict(os.environ, AGENT_CAST_CONFIG=str(config_file), AGENT_CAST_TIMEOUT="1")
+            task_id = "2" * 32
+            request = {"action": "submit", "id": task_id, "scene": "ask", "member": "pi",
+                       "project": "demo", "task": "test task", "timeout": 1}
+
+            def receiver(payload):
+                return subprocess.run([sys.executable, str(CAST_PY), "serve-ssh", str(projects)],
+                                      env=env, input=json.dumps(payload), text=True, encoding="utf-8",
+                                      capture_output=True, timeout=15)
+
+            first = receiver(request)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(json.loads(first.stdout)["state"], "queued")
+            repeat = receiver(request)
+            self.assertEqual(repeat.returncode, 0, repeat.stderr)
+            conflict = receiver(dict(request, task="other task"))
+            self.assertEqual(conflict.returncode, 1, conflict.stderr)
+            for _ in range(25):
+                received = receiver({"action": "result", "id": task_id, "member": "pi"})
+                self.assertEqual(received.returncode, 0, received.stderr)
+                job = json.loads(received.stdout)
+                if job["state"] not in ("queued", "running"):
+                    break
+                time.sleep(0.25)
+            self.assertEqual(job["state"], "completed", job)
+            self.assertEqual(job["answer"].strip(), "hello")
+            self.assertEqual(ledger.read_text(encoding="utf-8"), "run\n")
+            wrong_member = receiver({"action": "result", "id": task_id, "member": "codex"})
+            self.assertEqual(wrong_member.returncode, 1, wrong_member.stderr)
+
     def test_run_serializes_task_without_building_a_shell_command(self) -> None:
         member = {"kind": "ssh", "cmd": ["demo", "fixed command"], "remote_member": "codex"}
         config = {"members": {"remote": member}, "tested": {}, "scenes": {}}
