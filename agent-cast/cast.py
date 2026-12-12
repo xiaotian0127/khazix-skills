@@ -24,7 +24,8 @@ run 先打印对方的最终回答，再打印后续处理提示，最后一行�
   cast.py status <成员:任务编号>                 查看远端任务状态
   cast.py result <成员:任务编号>                 取回远端任务结果
   cast.py ssh-worker <项目配置.json> <任务编号>   远端后台任务入口，由 serve-ssh 启动
-  点名 SSH 成员时，run 的目录参数填写远端项目别名。
+  cast.py sync . --to <SSH 成员> [--approve <预览码> | --revoke]   本机预览、授权或撤销
+  run / submit 用远端项目别名或 .（当前目录快照）。submit 支持 --to 成员1,成员2。
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ import errno
 import glob
 import json
 import math
+from pathlib import Path
 import os
 import queue
 import re
@@ -50,6 +52,8 @@ import threading
 import time
 import uuid
 from typing import Any, Callable, Iterator, Literal, Optional, TextIO, TypedDict
+
+import cast_sync
 
 try:
     import fcntl
@@ -1775,6 +1779,7 @@ def reset(args: list[str]) -> None:
             os.remove(cfg)
         if os.path.exists(st):
             os.remove(st)
+        grants_path().unlink(missing_ok=True)
     print(f"设置与运行状态已清空（{cfg}）。用户自己加的场景还在。下次用会重新找一遍这台电脑上的助手。")
 
 
@@ -1980,9 +1985,9 @@ def print_ssh_answer(result: dict[str, Any], project: str, member: str, after: s
 
 
 def run_ssh(name: str, member: MemberConfig, scene: SceneSpec, project: str, task: str) -> None:
-    request = ssh_task_request(scene, project, task)
+    request = local_request(scene, task, {name: member}) if project == "." else ssh_task_request(scene, project, task)
     result = ssh_request(name, member, request, request["timeout"] * 60 + 180)
-    print_ssh_answer(result, project, member["remote_member"], scene["after"])
+    print_ssh_answer(result, request["project"], member["remote_member"], scene["after"])
 
 
 def read_ssh_projects(path: str) -> dict[str, str]:
@@ -2011,11 +2016,14 @@ def prepare_ssh_task(request: Any, projects: dict[str, str]) -> tuple[Config, Sc
     if not member or member["kind"] not in ("codex", "agy", "claude", "pi"):
         raise Fail("远端成员须是本机安装的 Codex、Antigravity、Claude Code 或 Pi", 1)
     config["members"][name] = dict(member, remote_readonly=True)
+    limit = min(validate_timeout_minutes(request["timeout"]), timeout_minutes())
+    if request["project"].startswith(cast_sync.PREFIX) and request["project"] not in projects:
+        cache = cast_sync.cache_root(config_path())
+        return config, scene, str(cache), cast_sync.lookup(cache, request["project"]), limit
     path = projects.get(request["project"]) if isinstance(projects, dict) else None
     if not isinstance(path, str) or not os.path.isabs(os.path.expanduser(path)):
         raise Fail("项目未登记，或登记的路径不是绝对路径", 1)
     folder = os.path.realpath(os.path.expanduser(path))
-    limit = min(validate_timeout_minutes(request["timeout"]), timeout_minutes())
     try:
         root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=folder, encoding="utf-8", timeout=10).strip()
         if os.path.normcase(os.path.realpath(root)) != os.path.normcase(folder):
@@ -2035,9 +2043,12 @@ def execute_ssh_task(config: Config, scene: SceneSpec, folder: str, commit: str,
             archive = os.path.join(work, "project.tar")
             checkout = os.path.join(work, "project")
             os.mkdir(checkout)
-            subprocess.run(["git", "archive", "--format=tar", "-o", archive, commit], cwd=folder, check=True, timeout=60)
-            with tarfile.open(archive) as contents:
-                contents.extractall(checkout, filter="data")
+            if request["project"] == cast_sync.PREFIX + commit and folder == str(cast_sync.cache_root(config_path())):
+                cast_sync.checkout(Path(folder), commit, checkout)
+            else:
+                subprocess.run(["git", "archive", "--format=tar", "-o", archive, commit], cwd=folder, check=True, timeout=60)
+                with tarfile.open(archive) as contents:
+                    contents.extractall(checkout, filter="data")
             _, before = snapshot(checkout)
             task = request["task"]
             if config["members"][name]["kind"] == "agy":
@@ -2135,7 +2146,7 @@ def ssh_worker(args: list[str]) -> None:
         job["state"] = "completed"
     except Fail as error:
         job.update(state="failed", code=error.code, error=str(error))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, cast_sync.SyncError) as error:
         job.update(state="failed", code=2, error=f"远端任务执行失败：{error}")
     write_json_atomic(path, job)
 
@@ -2156,6 +2167,12 @@ def serve_ssh(args: list[str]) -> None:
     action = request.pop("action", None)
     if action is None:
         result = execute_ssh_task(*prepare_ssh_task(request, read_ssh_projects(projects_file)), request)
+    elif action in ("sync-check", "sync-put"):
+        name = request.pop("member", None)
+        if not valid_alias(name) or load()["members"].get(name, {}).get("kind") not in ("codex", "agy", "claude", "pi"):
+            raise Fail("无效的快照接收成员", 1)
+        with state_lock():
+            result = cast_sync.receive(cast_sync.cache_root(config_path()), action, request)
     elif action == "submit":
         job_id = request.pop("id", None)
         ssh_job_path(job_id)
@@ -2190,19 +2207,113 @@ def ssh_target(name: str) -> MemberConfig:
     return member
 
 
+def grants_path() -> Path:
+    return Path(config_path()).with_name("sync-grants.json")
+
+
+def read_grants() -> dict[str, Any]:
+    path = grants_path()
+    grants = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(grants, dict):
+        raise Fail("同步授权文件无效", 1)
+    return grants
+
+
+def sync_scope(root: Path, member: MemberConfig) -> str:
+    profile = member.get("ssh_config") or os.environ.get("AGENT_CAST_SSH_CONFIG") or "~/.ssh/config"
+    path = Path(profile).expanduser().resolve()
+    info = root.stat()
+    return cast_sync.fingerprint([os.path.normcase(str(root)), info.st_dev, info.st_ino, member["cmd"],
+                                  str(path), cast_sync.sha(path.read_bytes()) if path.is_file() else None])
+
+
+def sync(args: list[str]) -> None:
+    revoke = "revoke" in flags(args, "--revoke")
+    extra = options(args, "--to", "--approve")
+    if args != ["."] or not extra.get("to") or (revoke and "approve" in extra):
+        raise Fail("用法：sync . --to <SSH 成员> [--approve <预览码> | --revoke]", 1)
+    root = Path.cwd().resolve()
+    member = ssh_target(extra["to"])
+    scope = sync_scope(root, member)
+    host = member["cmd"][0]
+    if revoke:
+        with state_lock():
+            grants = read_grants()
+            grants.pop(scope, None)
+            write_json_atomic(str(grants_path()), grants)
+        print(f"已撤销 {root} → {host} 的本机同步授权。已发出的任务和远端缓存不受影响。")
+        return
+    manifest, blobs, skipped = cast_sync.collect(root)
+    preview_id = cast_sync.fingerprint([scope, manifest])[:16]
+    if "approve" in extra:
+        if extra["approve"] != preview_id:
+            raise Fail("预览码无效或内容已变，请重新预览后确认", 1)
+        with state_lock():
+            grants = read_grants()
+            grants[scope] = {"root": str(root), "host": host}
+            write_json_atomic(str(grants_path()), grants)
+        print(f"已授权 {root} → {host}，只在点名派单时同步，当前未上传。")
+        return
+    print(f"本机预览 {root} → {host}，共 {len(manifest)} 个文件，"
+          f"{sum(len(blobs[h]) for h in manifest.values())} 字节，跳过 {skipped} 项或目录。")
+    for rel in manifest:
+        print(rel)
+    if scope in read_grants():
+        print("此目录和 SSH 目标已授权。")
+    print(f"预览码 {preview_id}。授权涵盖此目标的成员和今后符合筛选规则的文件。"
+          "派单时模型服务可能接收项目内容。请核对清单与隐私，确认前不上传。")
+
+
+def local_request(scene: SceneSpec, task: str, targets: dict[str, MemberConfig]) -> dict[str, Any]:
+    if scene["write"] or not task.strip():
+        raise Fail("本机快照只接受非空的只读任务", 1)
+    root = Path.cwd().resolve()
+    scopes = {sync_scope(root, m) for m in targets.values()}
+    if len(scopes) != 1:
+        raise Fail("一次同步只能派给同一个 SSH 目标的成员", 1)
+    scope = scopes.pop()
+    name = next(iter(targets))
+    member = targets[name]
+    if scope not in read_grants():
+        raise Fail(f"尚未授权，请先运行 sync . --to {name} 在本机预览，再由用户确认", 1)
+    manifest, blobs, skipped = cast_sync.collect(root)
+
+    def send(payload):
+        if sync_scope(root, member) != scope or scope not in read_grants():
+            raise Fail("同步授权或 SSH 配置已变更", 1)
+        return ssh_request(name, member, payload, 90)
+
+    project, count, size = cast_sync.upload(manifest, blobs, send)
+    say(f"快照 {project}，共 {len(manifest)} 个文件，跳过 {skipped} 项或目录，增量上传 {count} 份内容共 {size} 字节")
+    return ssh_task_request(scene, project, task)
+
+
 def submit(args: list[str]) -> None:
     extra = options(args, "--to", "--job-id")
     if len(args) != 3 or not extra.get("to"):
         raise Fail("用法：submit <只读场景> <远端项目> <任务> --to <SSH 成员> [--job-id <任务编号>]", 1)
-    name = extra["to"]
-    member = ssh_target(name)
-    job_id = extra.get("job_id") or uuid.uuid4().hex
-    if not SSH_JOB_ID_RE.fullmatch(job_id):
+    names = extra["to"].split(",")
+    targets = {n: ssh_target(n) for n in names}
+    if len(targets) != len(names) or len(names) > 4 or (len(names) > 1 and "job_id" in extra):
+        raise Fail("一次可点名 1 至 4 个不同成员，多人任务请让系统分配编号", 1)
+    if "job_id" in extra and not SSH_JOB_ID_RE.fullmatch(extra["job_id"]):
         raise Fail("SSH 任务编号须为 32 位小写十六进制", 1)
-    request = ssh_task_request(scene_of(args[0]), args[1], read_task(args[2]))
-    say(f"任务编号：{name}:{job_id}（连接中断后仍可用该编号查询）")
-    result = ssh_request(name, member, {**request, "action": "submit", "id": job_id}, 45)
-    print_ssh_job(name, job_id, result, False)
+    scene = scene_of(args[0])
+    request = (local_request(scene, args[2], targets) if args[1] == "." else
+               ssh_task_request(scene, args[1], read_task(args[2])))
+    failures = []
+    for name, member in targets.items():
+        job_id = extra.get("job_id") or uuid.uuid4().hex
+        say(f"任务编号：{name}:{job_id}（连接中断后仍可用该编号查询）")
+        try:
+            result = ssh_request(name, member, {**request, "action": "submit", "id": job_id}, 45)
+            print_ssh_job(name, job_id, result, False)
+        except Fail as error:
+            if len(names) == 1:
+                raise
+            failures.append(f"{name}:{job_id} {error}")
+    if failures:
+        raise Fail("部分提交未确认，请按编号查询，避免重复派单。" + "；".join(failures))
 
 
 def print_ssh_job(name: str, job_id: str, result: dict[str, Any], get_answer: bool) -> None:
@@ -2257,9 +2368,9 @@ def run(args: list[str]) -> None:
             resume = raw_resume
     if told and extra.get("to") and told != extra["to"]:
         raise Fail(f"--to {extra['to']} 与 --resume 里的成员 {told} 不一致，请只保留正确的那个。", 1)
-    task = read_task(args[2])
     target = extra.get("to") or told
     remote = config["members"].get(target)
+    task = args[2] if remote and remote["kind"] == "ssh" and args[1] == "." else read_task(args[2])
     if remote and remote["kind"] == "ssh":
         if switched or set(extra) - {"to", "me"}:
             raise Fail("SSH 只读任务通过 --to 点名，模型和深度由远端配置，追问时请重新派发", 1)
@@ -2409,6 +2520,7 @@ COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "models": models,
     "member": member,
     "member-ssh": member_ssh,
+    "sync": sync,
     "serve-ssh": serve_ssh,
     "submit": submit,
     "status": lambda args: ssh_job_command(args, "status"),
@@ -2443,11 +2555,17 @@ def main() -> None:
         say(str(error))
         say("像是你自己被关在沙箱里：另一家助手要联网、要写它自己的数据目录，这条命令得申请在沙箱外运行。")
         sys.exit(2)
+    except (cast_sync.SyncError, ValueError, subprocess.TimeoutExpired) as error:
+        say(str(error))
+        sys.exit(1)
     except BrokenPipeError:
         try:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         except OSError:
             pass
+    except OSError as error:
+        say(f"文件或系统操作失败：{error}")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

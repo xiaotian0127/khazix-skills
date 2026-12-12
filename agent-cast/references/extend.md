@@ -62,6 +62,25 @@ cast.py result <成员:任务编号>
 
 提交时固定远端的 Git 提交，任务状态和结果保存在远端用户的 Agent Cast 配置目录下的 `ssh-jobs/`。每次查询重新建立一次短 SSH 连接，可以断开终端后再查询。提交回执丢失时，先用本机打印的编号查状态；若远端没有任务记录，用相同参数和 `--job-id <32 位任务编号>` 重试。相同编号只执行一次。服务器重启中断的任务需要新建编号重跑。
 
+### 本机项目快照
+
+在两端同时更新 `cast.py` 和 `cast_sync.py`。远端在 Agent Cast 用户配置文件旁创建空文件 `ssh-sync.enabled` 开启接收，移走它即可关闭。保留原本的受限 SSH 入口和项目映射文件（只用快照时可写 `{}`）。只对可信任的专用账户启用，所有持有该入口密钥的人可使用同一缓存。
+
+本机需有 Git。进入希望分享的目录，无需建仓、提交或推送。用实际技能脚本路径代替下例的 `cast.py`。第一步仅在本机列清单。核对后用预览码授权，如果目录、目标或内容有变化，请重新预览。
+
+```shell
+python cast.py sync . --to remote-codex
+python cast.py sync . --to remote-codex --approve <预览码>
+python cast.py submit ask . "查看入口文件，说明项目如何启动" --to remote-codex,remote-antigravity
+python cast.py result <成员:任务编号>
+python cast.py sync . --to remote-codex --revoke
+```
+
+- 授权记在本机用户配置旁的 `sync-grants.json`，范围为当前真实目录和该 SSH 目标（主机别名、入口命令和主配置文件）。同一目标的不同成员共用授权。授权后，只有点名并使用 `.` 才同步，包括后续符合规则的新文件。任务参数按字面文本发送，请勿写入敏感数据。
+- 扫描当前磁盘文件，含未提交及未跟踪文件。只选常见 UTF-8 源码、配置和文档，跳过隐藏项、嵌套仓库、链接、常见依赖、构建产物、二进制和命中敏感模式的文件。单文件上限 256 KiB，整份最多 2000 个文件、12 MiB。过滤无法识别所有个人信息。项目根目录可添加 `.agentcastignore`，每行一个额外排除的相对路径或文件名模式，如 `internal/`、`*.private.md`。匹配不区分大小写，支持星号和问号，不能取消默认排除。也遵守 Git 忽略规则。
+- 每次通过 SSH 发送路径和 SHA-256 清单，只上传缺失内容。远端按清单创建任务副本，删除或改名不会留下旧路径。最多同时点名四位同机成员，分别返回异步编号。用 `run ask .` 可同步等待一个成员。快照编号对应筛选后的内容，没有 Git 历史或自动 diff。
+- 远端 `ssh-snapshots/` 缓存上限 128 MiB，超过 24 小时未复用的内容在下次同步时清理。撤销阻止后续同步，已上传内容、`ssh-jobs/` 中的任务与回复及模型服务端记录不会因此删除。临时工作副本与工具只读设置不能替代系统级隔离。
+
 ## 自定义场景
 
 内置场景在 `scenes/` 目录。自己加的场景放在 `~/.config/agent-cast/scenes/`，这样升级 skill 时不会被覆盖；和内置场景同名时，优先使用你自己的版本。
@@ -108,7 +127,7 @@ after: 拿到回答后的处理方式 （可选：脚本会在结果末尾提示
 
 ```bash
 python3 tests/lint_agent_cast.py
-python3 -m unittest discover -s tests -p 'test_agent_cast.py'
+python3 -m unittest discover -s tests -p 'test_agent_cast*.py'
 ```
 
 第一条做静态和结构校验（语法、未定义变量、场景与名录格式、文档里的命令参数和链接、密钥扫描）；第二条用模拟助手把所有护栏和流程完整走一遍，不消耗真实额度。
